@@ -38,7 +38,7 @@
     <span><span class="pill {{ r.badge[0] }}">{{ _(r.badge[1]) }}</span></span>
     <span class="acc">{% for text, strong in r.where %}{% if strong %}<b>{{ _(text) }}</b>{% else %}{{ _(text) }}{% endif %}{% endfor %}</span>
     <span class="when">{{ r.when }}</span>
-    <span class="ra">{% if r.reconnect %}<a class="btn sm warn" href="{{ base }}/connections/{{ c.id }}/login">{{ _("Sign in") if c.status == "never_run" else _("Reconnect") }}</a>{% endif %}</span>
+    <span class="ra">{% if r.reconnect %}<a class="btn sm {{ 'warn' if r.needs_login }}" href="{{ base }}/connections/{{ c.id }}/login">{{ _("Sign in") if c.status == "never_run" else _("Reconnect") }}</a>{% endif %}</span>
     <svg class="cv" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
   </summary>
   <div class="det {{ '' if r.help else 'one' }}">

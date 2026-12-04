@@ -57,9 +57,11 @@ def run_connection(db: Session, sure: SureClient, settings: Settings, p: Provide
     except NeedsAuth as e:
         db.rollback()
         c.status, c.message, c.next_run_at = "needs_auth", str(e), None
+        log.warning("connection %s (%s) needs sign-in: %s", c.id, p.name, c.message)
     except Blocked as e:
         db.rollback()
         c.status, c.message, c.next_run_at = "blocked", str(e), now() + _jitter(interval)
+        log.warning("connection %s (%s) blocked: %s", c.id, p.name, c.message)
     except Exception as e:  # noqa: BLE001 - any provider failure must leave Sure untouched and be visible
         db.rollback()
         if _rejected(e):

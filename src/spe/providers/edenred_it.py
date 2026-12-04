@@ -70,7 +70,9 @@ class EdenredClient:
         r.raise_for_status()
         m = re.search(r"Liferay\.authToken\s*=\s*['\"]([^'\"]+)", r.text)
         if not m or "/group/portale-beneficiari" not in str(r.url):
-            raise Blocked(f"Edenred portal did not open a session (landed on {r.url.path}): layout or access changed")
+            title = re.search(r"<title>\s*([^<]{0,80})", r.text)  # host and title only: the URL's query may carry tokens
+            raise Blocked(f"Edenred portal did not open a session (landed on {r.url.host}{r.url.path}, "
+                          f"HTTP {r.status_code}, title {title.group(1).strip() if title else None!r}): layout or access changed")
         self.p_auth = m.group(1)
 
     def invoke(self, method: str, args: dict) -> dict:

@@ -267,7 +267,7 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
             gc = c.cursor["gift_card"]  # read once in full: the ledger's balance before its first row
             opening = (Decimal(gc["opening"][0]), date.fromisoformat(gc["opening"][1]), Decimal(gc["balance"]))
         return {"c": c, "ui": ui, "badge": badge(c), "where": where, "when": f"{every} · {last}", "fields": fields,
-                "open": c.id == open_id, "reconnect": needs_login and can_import(c), "help": help_, "opening": opening}
+                "open": c.id == open_id, "reconnect": can_import(c), "needs_login": needs_login, "help": help_, "opening": opening}
 
     def sure_accounts(user: User) -> tuple[dict[str, dict], str | None]:
         try:
@@ -567,7 +567,7 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
 
     def source(d: Session, c: Connection, ui: ProviderUI, b: tuple[str, str], tr: Tr) -> dict:
         cur = c.cursor or {}
-        out = {"c": c, "name": ui.name, "badge": b, "reconnect": c.status == "needs_auth" and can_import(c), "l1_cls": "",
+        out = {"c": c, "name": ui.name, "badge": b, "reconnect": can_import(c), "l1_cls": "",
                "l2": tr("Last %(last)s · next %(next)s", last=views.when(c.last_success_at, tr), next=views.when(c.next_run_at, tr)) if c.enabled
                else tr("Paused")}
         if c.provider == "edenred_it":

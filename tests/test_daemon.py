@@ -303,6 +303,11 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
         conn_ = db.get(Connection, 1)
         assert vault.unseal("s", conn_.session)["cookies"][0]["name"] == "at-acbit" and conn_.sync_requested
     assert c.post("/enrich/connections/1/login/cancel", **post).status_code == 404  # nothing left open
+    with Session(engine) as db:  # signed in but failing for another reason: signing in again stays one click away
+        db.get(Connection, 1).status = "blocked"
+        db.commit()
+    for page in ("/enrich/", "/enrich/connections"):
+        assert 'href="/enrich/connections/1/login">Riconnetti' in c.get(page).text
 
     # what the page sends becomes CDP input; anything else is dropped
     assert to_cdp({"t": "key", "down": True, "key": "Enter", "code": "Enter", "keyCode": 13})[0][1]["text"] == "\r"

@@ -54,8 +54,9 @@ h2 a{color:var(--muted);font-weight:500;font-size:12.5px}
     <div class="big num">{{ s.big }}<span>{{ _(s.unit) }}</span></div>
     <div class="l1 {{ s.l1_cls }}">{{ s.l1 }}</div>
     <div class="l2">{{ s.l2 }}</div>
-    {% if s.reconnect %}<div class="acts"><a class="btn sm warn" href="{{ base }}/connections/{{ s.c.id }}/login">{{ _("Reconnect") }}</a></div>
-    {% else %}<form method="post" action="{{ base }}/connections/{{ s.c.id }}/sync"><button class="btn sm">{{ _("Sync") }}</button></form>{% endif %}
+    {% if s.c.status == "needs_auth" and s.reconnect %}<div class="acts"><a class="btn sm warn" href="{{ base }}/connections/{{ s.c.id }}/login">{{ _("Reconnect") }}</a></div>
+    {% else %}<form method="post" action="{{ base }}/connections/{{ s.c.id }}/sync"><button class="btn sm">{{ _("Sync") }}</button>
+      {% if s.reconnect %}<a class="btn sm" href="{{ base }}/connections/{{ s.c.id }}/login">{{ _("Reconnect") }}</a>{% endif %}</form>{% endif %}
   </div>
 {% else %}
   <div class="card empty"><a class="btn pri" href="{{ base }}/connections/new">{{ _("+ Add connection") }}</a></div>
