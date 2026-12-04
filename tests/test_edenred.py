@@ -2,18 +2,32 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
+import httpx
 from conftest import FakeSure, conn
 from sqlalchemy import select
 
 from spe import vouchers, writer
 from spe.db import Evidence
-from spe.providers.edenred_it import WALLET, keep_first_ids, normalize
+from spe.providers.edenred_it import WALLET, EdenredClient, keep_first_ids, normalize
 from spe.vouchers import Kind
 
 
 def row(when, code, value="8", n=1, shop="100001", term="000000001", desc="Utilizzo BUONI/VOUCHER presso ESSELUNGA - MILANO - CENTRO"):
     return {"dataOperazione": when, "codOperazione": code, "valBuono": value, "numBuoni": str(n), "descOperazione": desc,
             "elencoDettagli": [{"eserCd": shop, "termCd": term}]}
+
+
+def test_portal_session_opens_through_the_json_handoff():
+    def portal(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/nup/sso":  # answers where to go instead of redirecting (since 2026-12)
+            return httpx.Response(200, json={"redirectPage": "/group/portale-beneficiari?language=it-IT"}, headers={"set-cookie": "JSESSIONID=s; Path=/"})
+        assert req.url.path == "/group/portale-beneficiari" and req.headers["cookie"] == "JSESSIONID=s"
+        return httpx.Response(200, text="<script>Liferay.authToken = 'pa';</script>")
+
+    client = EdenredClient("rt", transport=httpx.MockTransport(portal))
+    client.access_token = "at"
+    client.open_portal()
+    assert client.p_auth == "pa"
 
 
 def test_one_checkout_paid_with_three_vouchers_is_one_movement():

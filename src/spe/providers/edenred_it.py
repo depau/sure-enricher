@@ -3,8 +3,10 @@
 Unattended path, verified over plain HTTP:
   1. POST sso.eu.edenred.io/connect/token  grant_type=refresh_token, client_id=<public web client>
      -> access_token (1 h) + a NEW refresh_token (rotation: the old one stops working)
-  2. GET  beneficiari.edenred.it/nup/sso?redirectPage=...&accessToken=...  -> Liferay session cookies
-  3. GET  the portal page -> Liferay.authToken (p_auth)
+  2. GET  beneficiari.edenred.it/nup/sso?redirectPage=...&accessToken=...  -> Liferay session cookies, and (since
+     2026-12) 200 JSON {"redirectPage": "/group/portale-beneficiari?..."} instead of a redirect to it. The SPA now
+     POSTs it with an MFAUUID too; the server ignored that field when checked on 2026-12-04.
+  3. GET  redirectPage -> Liferay.authToken (p_auth)
   4. POST /api/jsonws/invoke  cmd={"/RIS_Beneficiari-portlet.restinsoap/<method>": {...}}, p_auth
      get-session-object (cards, ids), pb.getSaldoCarte (balance per support), pb.getLogOperazioni (movements)
 The first refresh token comes from an interactive login in a browser (password + SMS OTP), imported via CDP.
@@ -66,8 +68,12 @@ class EdenredClient:
         return self.refresh_token
 
     def open_portal(self) -> None:
-        r = self.http.get(f"{PORTAL}/nup/sso", params={"redirectPage": "/group/portale-beneficiari?language=it-IT", "accessToken": self.access_token})
+        r = self.http.get(f"{PORTAL}/nup/sso", params={"redirectPage": "/group/portale-beneficiari?language=it-IT", "accessToken": self.access_token},
+                          headers={"Accept": "application/json"})
         r.raise_for_status()
+        if "json" in r.headers.get("content-type", ""):
+            r = self.http.get(r.url.join(r.json()["redirectPage"]))
+            r.raise_for_status()
         m = re.search(r"Liferay\.authToken\s*=\s*['\"]([^'\"]+)", r.text)
         if not m or "/group/portale-beneficiari" not in str(r.url):
             title = re.search(r"<title>\s*([^<]{0,80})", r.text)  # host and title only: the URL's query may carry tokens
