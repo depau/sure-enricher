@@ -171,13 +171,20 @@ def keep_first_ids(moves: list[VoucherMovement], known_keys: list[str]) -> list[
 
 
 def session_from_browser(tab: loginbrowser.LoginTab) -> dict:
-    """The refresh token the portal keeps once the owner signed in (only readable on the portal's own origin)."""
-    raw = tab.evaluate(f"location.origin === '{PORTAL}' ? localStorage.getItem('refreshToken') : null")
+    """The refresh token the portal keeps once the owner signed in (only readable on the portal's own origin).
+
+    Since 2026-12 the SMS code is asked by the portal itself, after it already stored the tokens: a refresh token taken
+    then belongs to a session that never passed the code, and the portal handoff rejects its access tokens
+    (maintenance page, error=introspect). The portal stores uuidToken (the MFA identifier) once the code is accepted.
+    """
+    raw = tab.evaluate(f"location.origin === '{PORTAL}' ? [localStorage.getItem('refreshToken'), localStorage.getItem('uuidToken')] : null")
     if raw is None:
         raise NeedsAuth("not back on beneficiari.edenred.it yet: finish signing in")
-    stored = json.loads(raw) if raw else None
+    stored = json.loads(raw[0]) if raw[0] else None
     if not stored or not stored.get("data"):
         raise NeedsAuth("the Edenred tab is not signed in yet")
+    if not raw[1]:
+        raise NeedsAuth("the Edenred tab has not accepted the SMS code yet")
     return {"refresh_token": stored["data"], "imported_at": datetime.now(ROME).isoformat()}
 
 

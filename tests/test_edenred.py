@@ -3,12 +3,20 @@ from datetime import date
 from decimal import Decimal
 
 import httpx
+import pytest
 from conftest import FakeSure, conn
 from sqlalchemy import select
 
 from spe import vouchers, writer
 from spe.db import Evidence
-from spe.providers.edenred_it import WALLET, EdenredClient, keep_first_ids, normalize
+from spe.providers import NeedsAuth
+from spe.providers.edenred_it import (
+    WALLET,
+    EdenredClient,
+    keep_first_ids,
+    normalize,
+    session_from_browser,
+)
 from spe.vouchers import Kind
 
 
@@ -28,6 +36,19 @@ def test_portal_session_opens_through_the_json_handoff():
     client.access_token = "at"
     client.open_portal()
     assert client.p_auth == "pa"
+
+
+def test_the_session_is_imported_only_after_the_sms_code():
+    class Tab:
+        def __init__(self, uuid):
+            self.storage = ['{"data": "rt"}', uuid]
+
+        def evaluate(self, expression):
+            return self.storage
+
+    with pytest.raises(NeedsAuth):  # signed in, code page still open: its session would be refused later
+        session_from_browser(Tab(None))
+    assert session_from_browser(Tab('{"data": "mfa"}'))["refresh_token"] == "rt"
 
 
 def test_one_checkout_paid_with_three_vouchers_is_one_movement():
