@@ -122,11 +122,13 @@ def serve() -> int:
     auth = SureAuth(engine, settings)
     sched = Scheduler(engine, settings, auth, discover())
     app = create_app(sched, auth)
+    web_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
-    async def lifespan(_: object) -> AsyncIterator[None]:
+    async def lifespan(a: object) -> AsyncIterator[None]:
         sched.start()
-        yield
+        async with web_lifespan(a):
+            yield
         sched.stop()  # finishes the provider call in flight (HTTP timeouts bound it)
 
     app.router.lifespan_context = lifespan

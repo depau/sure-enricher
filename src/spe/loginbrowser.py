@@ -1,12 +1,18 @@
 """Sign-ins happen in the login browser (docker/login-browser), driven over CDP and shown to the user in /enrich.
 
 Each sign-in gets its own browser context: separate cookies and storage, so users never see each other's
-sessions, and disposing the context afterwards erases everything the sign-in left behind.
+sessions, and disposing the context afterwards erases everything the sign-in left behind. Nothing outlives a
+sign-in in the browser, so on Kubernetes it can run only while sign-ins are open (Deployment).
 """
 
 import json
+import logging
 import re
 import socket
+import ssl
+import threading
+import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,6 +20,8 @@ import httpx
 from websockets.sync.client import connect
 
 WINDOW = {"width": 1280, "height": 900}
+START_TIMEOUT = 120  # seconds for a scaled-down browser to answer CDP: scheduling, an image pull, Chromium's start
+log = logging.getLogger(__name__)
 
 
 def _call(ws_url: str, method: str, params: dict) -> Any:
@@ -28,6 +36,66 @@ def _call(ws_url: str, method: str, params: dict) -> Any:
 
 def ws_base(cdp_url: str) -> str:
     return cdp_url.replace("http", "ws", 1).rstrip("/")
+
+
+class Deployment:
+    """The login browser's Kubernetes Deployment, at one replica while sign-ins hold it and at zero otherwise.
+
+    Scaled through the API with the pod's service account, which needs `patch` on this Deployment's `scale`.
+    """
+
+    API = "https://kubernetes.default.svc"
+    ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+
+    def __init__(self, name: str, client: httpx.Client | None = None, account: Path = ACCOUNT):
+        self.name, self.account = name, account
+        self.client = client or httpx.Client(base_url=self.API, timeout=10,
+                                             verify=ssl.create_default_context(cafile=account / "ca.crt"))
+        self.holds = 0
+        self.lock = threading.Lock()
+
+    def scale(self, replicas: int) -> None:
+        namespace = (self.account / "namespace").read_text().strip()
+        token = (self.account / "token").read_text().strip()  # read every time: the kubelet rotates it
+        self.client.patch(f"/apis/apps/v1/namespaces/{namespace}/deployments/{self.name}/scale",
+                          content=json.dumps({"spec": {"replicas": replicas}}),
+                          headers={"authorization": f"Bearer {token}", "content-type": "application/merge-patch+json"}
+                          ).raise_for_status()
+
+    def hold(self, cdp_url: str, timeout: float = START_TIMEOUT) -> None:
+        """Starts the browser if needed and returns once CDP answers; raises (holding nothing) if it doesn't."""
+        with self.lock:
+            self.scale(1)  # every time, not only for the first hold: a Helm upgrade puts the chart's 0 back
+            self.holds += 1
+        try:
+            wait_for_cdp(cdp_url, timeout)
+        except BaseException:
+            self.release()
+            raise
+
+    def release(self) -> None:
+        with self.lock:
+            self.holds -= 1
+            if self.holds == 0:
+                self.stop()
+
+    def stop(self) -> None:
+        try:
+            self.scale(0)
+        except (httpx.HTTPError, OSError):
+            log.exception("could not scale the login browser %s down", self.name)
+
+
+def wait_for_cdp(cdp_url: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            httpx.get(f"{by_ip(cdp_url)}/json/version", timeout=2).raise_for_status()
+            return
+        except (httpx.HTTPError, OSError):  # no pod behind the Service yet, or Chromium still starting
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the login browser did not answer within {timeout:.0f} s") from None
+            time.sleep(1)
 
 
 def by_ip(cdp_url: str) -> str:

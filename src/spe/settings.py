@@ -14,6 +14,7 @@ class Settings:
     public_url: str = "http://127.0.0.1:8790"  # where browsers reach this UI; its path is the mount prefix
     database_url: str = "sqlite:///spe.db"
     login_browser_cdp: str | None = None  # CDP URL of the login browser, for importing provider sessions
+    login_browser_deployment: str | None = None  # on Kubernetes: its Deployment, run only during sign-ins
     disconnected_wipe_days: int = 30
     receipts_dir: str | None = None  # Esselunga receipt PDFs are kept here, per user and connection  # provider sessions of users Sure no longer accepts are erased after this
 
@@ -33,6 +34,7 @@ class Settings:
             public_url=(env.get("SPE_PUBLIC_URL") or cls.public_url).rstrip("/"),
             database_url=env.get("DATABASE_URL", cls.database_url),
             login_browser_cdp=env.get("SPE_LOGIN_BROWSER_CDP") or None,
+            login_browser_deployment=env.get("SPE_LOGIN_BROWSER_DEPLOYMENT") or None,
             disconnected_wipe_days=int(env.get("SPE_DISCONNECTED_WIPE_DAYS", cls.disconnected_wipe_days)),
             receipts_dir=env.get("SPE_RECEIPTS_DIR") or None,
         )

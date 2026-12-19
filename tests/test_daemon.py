@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal as D
@@ -321,6 +322,79 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
     assert (select_all["commands"], select_all["modifiers"]) == (["selectAll"], 0)
     assert "commands" not in to_cdp({"t": "key", "down": True, "key": "a", "keyCode": 65, "command": "Page.navigate"})[0][1]
     assert to_cdp({"t": "mouse", "type": "Runtime.evaluate", "x": 1, "y": 1}) == [] and to_cdp({"t": "eval"}) == []
+
+
+def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engine, monkeypatch, tmp_path):
+    import time
+    from datetime import UTC, datetime
+
+    from spe import loginbrowser, web
+
+    (tmp_path / "namespace").write_text("sure\n")
+    (tmp_path / "token").write_text("sa-token\n")
+    replicas: list[int] = []
+
+    def api(req: httpx.Request) -> httpx.Response:
+        assert (req.method, req.url.path) == ("PATCH", "/apis/apps/v1/namespaces/sure/deployments/sure-login-browser/scale")
+        assert req.headers["authorization"] == "Bearer sa-token" and req.headers["content-type"] == "application/merge-patch+json"
+        replicas.append(json.loads(req.content)["spec"]["replicas"])
+        return httpx.Response(200, json={})
+
+    answers, real_wait = {"cdp": True}, loginbrowser.wait_for_cdp
+
+    def wait_for_cdp(url, timeout):
+        assert replicas[-1] == 1, "waits for a browser that was asked to start"
+        if not answers["cdp"]:
+            raise TimeoutError("did not answer")
+
+    class FakeTab:
+        def __init__(self, cdp_url, url):
+            self.context, self.page_ws, self.closed = url, "ws://unused", False
+
+        def dispose_others(self, keep):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(web, "Deployment", lambda name: loginbrowser.Deployment(
+        name, httpx.Client(base_url="https://api", transport=httpx.MockTransport(api)), tmp_path))
+    monkeypatch.setattr(loginbrowser, "wait_for_cdp", wait_for_cdp)
+    monkeypatch.setattr(web, "LoginTab", FakeTab)
+    settings = replace(SETTINGS, login_browser_cdp="http://sure-login-browser:9222", login_browser_deployment="sure-login-browser")
+    auth = SureAuth(engine, settings, transport=httpx.MockTransport(FakeSureOAuth({"gina": set()}).handler))
+    post = {"headers": {"origin": "https://sure.example"}, "follow_redirects": False}
+    monkeypatch.setattr(web, "SWEEP_EVERY", 0.01)
+    with TestClient(create_app(Scheduler(engine, settings, auth, discover()), auth), base_url="https://sure.example") as c:
+        assert replicas == [0]  # a restart leaves no sign-in open
+        sign_in(c, "gina")
+        for provider in ("amazon_it", "esselunga", "aliexpress"):
+            c.post("/enrich/connections", data={"provider": provider}, **post)
+
+        assert c.get("/enrich/connections/1/login").status_code == 200 and replicas == [0, 1]
+        assert c.get("/enrich/connections/2/login").status_code == 200 and replicas == [0, 1, 1]
+        c.post("/enrich/connections/1/login/cancel", **post)
+        assert replicas[-1] == 1  # the other sign-in still needs it
+        c.post("/enrich/connections/2/login/cancel", **post)
+        assert replicas[-1] == 0
+
+        answers["cdp"] = False  # e.g. no node can take the pod
+        r = c.get("/enrich/connections/3/login", follow_redirects=False)
+        assert r.headers["location"] == "/enrich/connections?open=3&failed=unreachable#c3" and replicas[-2:] == [1, 0]
+
+        answers["cdp"] = True
+        c.get("/enrich/connections/1/login")
+        assert replicas[-1] == 1
+        later = datetime.now(UTC) + web.LOGIN_TTL + timedelta(minutes=1)
+        monkeypatch.setattr(web, "now", lambda: later)  # the sign-in was left without input: nobody opens another page
+        deadline = time.monotonic() + 5
+        while replicas[-1] != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert replicas[-1] == 0
+
+    # the real wait: nothing listens there, so it gives up
+    with pytest.raises(TimeoutError):
+        real_wait("http://127.0.0.1:9", timeout=0)
 
 
 def test_sign_in_tab_only_shows_the_provider_and_never_the_servers_network(monkeypatch):

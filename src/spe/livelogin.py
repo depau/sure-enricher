@@ -132,8 +132,8 @@ def landed(url: str, landing: str) -> bool:
 
 
 async def bridge(websocket: WebSocket, page_ws: str, domains: tuple[str, ...], landing: str,
-                 try_import: Callable[[], bool]) -> bool:
-    """Runs until either side closes or the session is imported (returns True then).
+                 try_import: Callable[[], bool], touch: Callable[[], None]) -> bool:
+    """Runs until either side closes or the session is imported (returns True then). touch() on every user input.
 
     While it runs, every document the tab loads goes through verdict(). Once the tab lands on `landing`, try_import()
     (the same check and import as the button, in a thread) is retried for a while: no button press needed.
@@ -242,6 +242,7 @@ async def bridge(websocket: WebSocket, page_ws: str, domains: tuple[str, ...], l
                 msg = json.loads(await websocket.receive_text())
                 if not isinstance(msg, dict):
                     continue
+                touch()
                 commands = to_cdp(msg)
                 for method, params in commands:
                     await send(method, params)

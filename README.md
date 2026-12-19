@@ -55,6 +55,7 @@ Images for `linux/amd64` and `linux/arm64`:
    | `DATABASE_URL` | defaults to SQLite in the data volume; Postgres: `postgresql+psycopg://user:pass@host/db` |
    | `SPE_RECEIPTS_DIR` | keep every Esselunga receipt PDF (set to `/receipts` in compose) |
    | `SPE_DISCONNECTED_WIPE_DAYS` | erase provider logins of users Sure no longer accepts after this many days (30) |
+   | `SPE_LOGIN_BROWSER_DEPLOYMENT` | Kubernetes only: the login browser's Deployment (replicas 0), started for sign-ins and stopped 20 minutes after the last input or when none is open; the pod's service account needs `patch` on its `deployments/scale` |
 
 3. Route `SPE_PUBLIC_URL`'s path to port 8790 in the reverse proxy in front of Sure, websockets included. Caddy:
 

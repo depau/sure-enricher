@@ -4,7 +4,10 @@ Opening any page without a session starts Sure's OAuth sign-in, which also gives
 token for the API and MCP. Session: a sealed cookie (SameSite=Lax), plus an Origin check on every POST.
 """
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -17,12 +20,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from jinja2 import Environment, PackageLoader, pass_context, select_autoescape
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from spe import livelogin, vault, views
 from spe.i18n import Tr, language
 from spe.auth import SureAuth
 from spe.db import Connection, Evidence, SureOp, User, now
-from spe.loginbrowser import LoginTab
+from spe.loginbrowser import Deployment, LoginTab
 from spe.providers import Context, NeedsAuth
 from spe.providers.edenred_it import opening_balance
 from spe.scheduler import Scheduler
@@ -37,7 +41,8 @@ IMPORT_FAILED = {
     "unreachable": "The login browser is not responding: try again shortly, or ask whoever runs the server.",
     "signed-out": "The sign-in doesn't look complete yet: finish signing in, then import the session.",
 }
-LOGIN_TTL = timedelta(minutes=20)  # an abandoned sign-in is erased after this
+LOGIN_TTL = timedelta(minutes=20)  # a sign-in left this long without input is erased
+SWEEP_EVERY = 60  # seconds
 
 
 @dataclass
@@ -347,6 +352,22 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
     # --- live sign-in in the login browser ---------------------------------------------------------------------
 
     logins: dict[int, Login] = {}  # connection id -> its open sign-in (one process: in memory is enough)
+    # Kubernetes: the browser runs while sign-ins hold it. Elsewhere (compose) it always runs.
+    browser = Deployment(s.login_browser_deployment) if s.login_browser_deployment else None
+
+    @asynccontextmanager
+    async def lifespan(_: object) -> AsyncIterator[None]:
+        if browser is not None:
+            await run_in_threadpool(browser.stop)  # left running by a restart: no sign-in survives one
+
+        async def sweeper() -> None:
+            while True:
+                await asyncio.sleep(SWEEP_EVERY)
+                await run_in_threadpool(sweep)
+
+        task = asyncio.create_task(sweeper())
+        yield
+        task.cancel()
 
     def sweep() -> None:
         for cid, login in list(logins.items()):
@@ -360,6 +381,8 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
                 login.tab.close()
             except Exception:  # noqa: BLE001 - the browser restarted: the context is gone already
                 log.warning("could not dispose the sign-in of connection %s", cid)
+            if browser is not None:
+                browser.release()
 
     def own_login(user: User, cid: int) -> Login:
         login = logins.get(cid)
@@ -376,12 +399,18 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
             if not can_import(c):
                 raise HTTPException(404)
             if cid not in logins or logins[cid].user_id != user.id:
-                close_login(cid)
+                held = False
                 try:
+                    if browser is not None:
+                        browser.hold(s.login_browser_cdp)  # before close_login: the browser stays up in between
+                        held = True
+                    close_login(cid)
                     tab = LoginTab(s.login_browser_cdp, sched.providers[c.provider].login_url)
                     tab.dispose_others({x.tab.context for x in logins.values()})
                 except (httpx.HTTPError, OSError, RuntimeError):
                     log.exception("login browser unavailable")
+                    if held:
+                        browser.release()
                     return back(f"/connections?open={cid}&failed=unreachable#c{cid}")
                 logins[cid] = Login(tab, user.id, now(), c.provider)
             return render("login.html", user, "connections", title=tr_for(user)("Reconnect %(name)s", name=tr_for(user)(PROVIDERS[c.provider].name)), c=c, ui=PROVIDERS[c.provider],
@@ -398,7 +427,7 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
         login.touched = now()
         provider = sched.providers[login.provider]
         if await livelogin.bridge(websocket, login.tab.page_ws, provider.domains, provider.login_url,
-                                  lambda: import_session(user, cid, login)):
+                                  lambda: import_session(user, cid, login), lambda: setattr(login, "touched", now())):
             close_login(cid)
 
     def import_session(user: User, cid: int, login: Login) -> bool:
@@ -589,8 +618,9 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
         return out
 
     if not base:
+        app.router.lifespan_context = lifespan
         return app
-    outer = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    outer = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)  # a mounted app's never runs
     outer.mount(base, app)
     outer.add_api_route(base, lambda: RedirectResponse(f"{base}/"), include_in_schema=False)
     outer.add_api_route("/healthz", healthz)  # probes hit the container directly, without the prefix
