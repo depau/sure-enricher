@@ -273,6 +273,9 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
         def dispose_others(self, keep):
             pass
 
+        def alive(self):
+            return True
+
         def cookies(self, domain):
             return [{"name": "at-acbit", "value": "v", "domain": ".amazon.it", "path": "/"}] if self.signed_in else []
 
@@ -325,7 +328,10 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
 
 
 def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engine, monkeypatch, tmp_path):
+    import contextlib
+    import threading
     import time
+    from concurrent.futures import ThreadPoolExecutor
     from datetime import UTC, datetime
 
     from spe import loginbrowser, web
@@ -342,14 +348,25 @@ def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engin
 
     answers, real_wait = {"cdp": True}, loginbrowser.wait_for_cdp
 
+    both = threading.Barrier(2)
+
     def wait_for_cdp(url, timeout):
         assert replicas[-1] == 1, "waits for a browser that was asked to start"
         if not answers["cdp"]:
             raise TimeoutError("did not answer")
+        if answers.get("slow"):  # until a second page load waits too, if one can
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(0.5)
+
+    tabs = []
 
     class FakeTab:
         def __init__(self, cdp_url, url):
-            self.context, self.page_ws, self.closed = url, "ws://unused", False
+            self.context, self.page_ws, self.closed, self.dead = url, "ws://unused", False, False
+            tabs.append(self)
+
+        def alive(self):
+            return not self.dead
 
         def dispose_others(self, keep):
             pass
@@ -376,6 +393,18 @@ def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engin
         c.post("/enrich/connections/1/login/cancel", **post)
         assert replicas[-1] == 1  # the other sign-in still needs it
         c.post("/enrich/connections/2/login/cancel", **post)
+        assert replicas[-1] == 0
+
+        tabs.clear()
+        answers["slow"] = True  # the page is reloaded while the browser starts: both loads share one sign-in
+        with ThreadPoolExecutor(2) as pool:
+            loads = list(pool.map(lambda _: c.get("/enrich/connections/1/login").status_code, range(2)))
+        assert loads == [200, 200] and len(tabs) == 1 and not tabs[0].closed
+        answers["slow"] = False
+        tabs[0].dead = True  # the browser died: a reload starts it again with a new tab
+        assert c.get("/enrich/connections/1/login").status_code == 200 and len(tabs) == 2 and replicas[-1] == 1
+        assert c.get("/enrich/connections/1/login").status_code == 200 and len(tabs) == 2
+        c.post("/enrich/connections/1/login/cancel", **post)
         assert replicas[-1] == 0
 
         answers["cdp"] = False  # e.g. no node can take the pod

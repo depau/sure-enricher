@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 WINDOW = {"width": 1280, "height": 900}
@@ -121,6 +122,14 @@ class LoginTab:
     @property
     def page_ws(self) -> str:
         return f"{ws_base(self.cdp_url)}/devtools/page/{self.target}"
+
+    def alive(self) -> bool:
+        """False once the tab is gone, usually because the browser stopped or restarted."""
+        try:
+            _call(self.browser_ws, "Target.getTargetInfo", {"targetId": self.target})
+        except (OSError, RuntimeError, WebSocketException):
+            return False
+        return True
 
     def cookies(self, domain_suffix: str) -> list[dict]:
         """This sign-in's cookies (httpOnly included) whose domain ends with domain_suffix: name, value, domain, path."""

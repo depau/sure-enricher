@@ -6,6 +6,7 @@ token for the API and MCP. Session: a sealed cookie (SameSite=Lax), plus an Orig
 
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -352,6 +353,9 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
     # --- live sign-in in the login browser ---------------------------------------------------------------------
 
     logins: dict[int, Login] = {}  # connection id -> its open sign-in (one process: in memory is enough)
+    # One at a time: overlapping loads of the page (a reload while the browser starts) would each open a tab and erase
+    # the other's. ponytail: one lock for everyone, a slow start also delays other users' sign-ins.
+    opening = threading.Lock()
     # Kubernetes: the browser runs while sign-ins hold it. Elsewhere (compose) it always runs.
     browser = Deployment(s.login_browser_deployment) if s.login_browser_deployment else None
 
@@ -394,11 +398,12 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
     @app.get("/connections/{cid}/login", response_class=HTMLResponse)
     def login_page(cid: int, user: Me, failed: str | None = None) -> Response:
         sweep()
-        with db() as d:
+        with opening, db() as d:
             c = own_connection(d, user, cid)
             if not can_import(c):
                 raise HTTPException(404)
-            if cid not in logins or logins[cid].user_id != user.id:
+            login = logins.get(cid)
+            if login is None or login.user_id != user.id or not login.tab.alive():
                 held = False
                 try:
                     if browser is not None:

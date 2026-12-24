@@ -1,5 +1,7 @@
 set -e
 export TZ=Europe/Rome DISPLAY=:0
+# A killed container restarts with the same /tmp: Xvfb refuses to start over the old lock, and sign-ins must not survive.
+rm -rf /tmp/.X0-lock /tmp/.X11-unix /tmp/profile
 Xvfb :0 -screen 0 1366x900x24 -nolisten tcp &
 sleep 1
 # Chromium ignores --remote-debugging-address: expose its loopback CDP port through socat.
