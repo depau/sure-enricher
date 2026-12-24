@@ -69,11 +69,68 @@ def test_one_order_two_shipments_and_a_refund_is_one_purchase():
     assert {t["store"] for t in txs} == {"www.amazon.it"}
 
 
+def test_one_charge_for_several_orders_is_one_purchase_only_when_their_totals_add_up():
+    [t] = parse_transactions(page(tx("22 dicembre 2026", "45.00", [B, C])))
+    orders = {B: {"date": date(2026, 12, 21), "items": [("Guanti", D("10.00"))], "total": D("15.00")},  # 5.00 shipping
+              C: {"date": date(2026, 12, 21), "items": [("Sciarpa", D("20.00")), ("Berretto", D("10.00"))], "total": D("30.00")}}
+    [p], held = build_purchases([t], orders)
+    assert held == [] and p.problems() == [] and (p.id, p.total) == (B, D("45.00"))
+    assert [(x.method, x.amount) for x in p.payments] == [("card", D("45.00"))]
+    assert [(ln.description, ln.amount) for ln in p.lines] == [("Guanti", D("15.00")), ("Sciarpa", D("20.00")), ("Berretto", D("10.00"))]
+
+    why = [(B, "one charge of €45.00 covers 2 orders: not split automatically")]
+    for wrong in ({"total": D("30.01")}, {"total": None}, {"items": []}):  # off by a cent, page without total, without items
+        assert build_purchases([t], {**orders, C: orders[C] | wrong}) == ([], why)
+    assert build_purchases([{**t, "kind": "Refund"}], orders) == ([], why)
+
+
+def test_a_held_shared_charge_is_read_again_for_the_totals_and_linked(db, monkeypatch):
+    class FakeClient:
+        fetched: list[str] = []
+
+        def __init__(self, cookies):
+            pass
+
+        def get(self, path, **params):
+            if "orderID" in params:
+                self.fetched.append(params["orderID"])
+                price = {B: "9,99", C: "42,95"}[params["orderID"]]
+                return (f"<div data-component='orderDate'>21 dicembre 2026</div><div data-component='itemTitle'>Articolo {price}</div>"
+                        f"<div data-component='unitPrice'>{price}€</div><div data-component='chargeSummary'>Subtotale: 1,00 € Totale: {price} €</div>")
+            return gc_page(D(0), []) if path == "/gc/balance" else page(tx("22 dicembre 2026", "52.94", [B, C]))
+
+        def cookies(self):
+            return []
+
+    monkeypatch.setattr(amazon, "AmazonClient", FakeClient)
+    monkeypatch.setattr(amazon, "PAGE_DELAY", 0)
+    c = conn(db, "amazon_it")
+    c.session = vault.seal("s", {"cookies": []})
+    c.cursor = {"orders": {o: {"date": "2026-12-21", "items": [["Articolo", "1.00"]]} for o in (B, C)}}  # cached before totals were kept
+    db.add(Evidence(user_id=1, connection_id=c.id, provider="amazon_it", key=B, kind="purchase", payload={"id": B},
+                    issue="one charge of €52.94 covers 2 orders: not split automatically"))
+    db.commit()
+    ctx = Context(db, None, Settings("http://sure.test", "s"), c)
+    for _ in range(2):
+        assert amazon.AmazonEU().sync(ctx).startswith("1 charges, 1 orders, 0 held")
+    assert sorted(FakeClient.fetched) == [B, C]  # read again once, then kept
+
+    [ev] = db.query(Evidence).all()
+    assert ev.issue == "not linked yet"
+    p = purchases.from_json(ev.payload)
+    charge = {"id": "t1", "date": "2026-12-21", "name": "Amazon", "amount_decimal": "52.94", "account": {"id": "card"}, "source": "bank"}
+    ops = purchases.plan_ops(p, purchases.match(p, [charge], {}, set()))
+    assert [o["kind"] for o in ops] == ["update", "split"]
+    assert ops[1]["fields"]["splits"] == [{"name": "Articolo 9,99", "amount": "9.99"}, {"name": "Articolo 42,95", "amount": "42.95"}]
+
+
 def test_order_page_components():
     html = """<div data-component="orderDate"><span>
       6 ottobre 2026 </span></div><div data-component="purchasedItems"><div data-component="itemTitle"><a>Oral-B iO 6
       Spazzolino</a></div><div data-component="unitPrice"><span>119,99€</span><span aria-hidden="true">119,99€</span></div></div>"""
-    assert parse_order(html) == {"date": date(2026, 10, 6), "items": [("Oral-B iO 6 Spazzolino", D("119.99"))]}
+    assert parse_order(html) == {"date": date(2026, 10, 6), "items": [("Oral-B iO 6 Spazzolino", D("119.99"))], "total": None}
+    html += '<div data-component="chargeSummary">Subtotale articoli: 98,35 € Costi di spedizione: 0,00 € Totale: 1.119,99 € Totale: 1.119,99 €</div>'
+    assert parse_order(html)["total"] == D("1119.99")
 
 
 def test_dates_from_every_euro_store_language():
@@ -87,7 +144,7 @@ def test_dates_from_every_euro_store_language():
 def test_euro_store_order_page_and_purchase_naming():
     html = """<div data-component="orderDate">6. Oktober 2026</div><div data-component="itemTitle">Buch</div>
       <div data-component="unitPrice">1.234,56&nbsp;€</div><div data-component="itemTitle">Livre</div><div data-component="unitPrice">€7.50</div>"""
-    assert parse_order(html) == {"date": date(2026, 10, 6), "items": [("Buch", D("1234.56")), ("Livre", D("7.50"))]}
+    assert parse_order(html) == {"date": date(2026, 10, 6), "items": [("Buch", D("1234.56")), ("Livre", D("7.50"))], "total": None}
     german = {**tx("7. Oktober 2026", "40.00", A), "orderData": [
         {"orderDisplayString": f"Bestellung {A}", "orderDetailsUrl": f"https://www.amazon.de/gp/css/summary/edit.html?orderID={A}"}]}
     [p], _ = build_purchases(parse_transactions(page(german)), {})

@@ -8,13 +8,15 @@ separate account (charges in USD) and is not covered.
 With the cookies of a signed-in browser:
   GET /cpe/yourpayments/transactions        __NEXT_DATA__ JSON: the 20 latest charges/refunds, each with
                                             date, amount, card, order number(s), Charge/Refund, status
-  GET /your-orders/order-details?orderID=   order date and items (title, unit price, quantity)
+  GET /your-orders/order-details?orderID=   order date, items (title, unit price, quantity) and total (chargeSummary)
   GET /gc/balance[?next=<token>]            gift card balance (#gc-ui-balance-gc-balance-value) and its ledger
                                             (#gc-balance-ledger-table), 15 rows a page, newest first: date, description
                                             (+ order link, or a gift card's masked code and serial number), signed
                                             amount, balance after it. No row id. Pages chain through "Successivo".
 One order = one purchase whose payment legs are its actual charges (shipments, installments, refunds), so the
 order total is never booked as an expense of its own. Items go into the notes; categories are left to the owner.
+Orders placed together may share one charge: when their totals add up to it exactly they are one purchase, under the
+first order's id; otherwise the charge is held.
 Gift card payments are not on the payments page: the ledger is the only place they show up. Its rows are written
 to a wallet account in Sure (like Edenred's vouchers) and become gift card legs of the orders they paid.
 Ledger wordings seen (Italian, the account's language): "Buono Regalo applicato all'ordine" (spent on an order),
@@ -149,7 +151,8 @@ def parse_order(html: str) -> dict:
     when = next((x for x in text.get("orderDate", []) if x), None)
     prices = [amount(m[0]) for x in text.get("unitPrice", []) if (m := PRICE.findall(x))]
     items = list(zip(text.get("itemTitle", []), prices, strict=False))
-    return {"date": store_date(when) if when else None, "items": items}
+    summary = PRICE.findall(" ".join(text.get("chargeSummary", [])))  # subtotal, shipping, VAT..., the total last
+    return {"date": store_date(when) if when else None, "items": items, "total": amount(summary[-1]) if summary else None}
 
 
 class AmazonClient:
@@ -257,6 +260,7 @@ def gift_card_movements(rows: list[dict]) -> list[VoucherMovement]:
 def build_purchases(txs: list[dict], orders: dict[str, dict], gift: list[dict] = ()) -> tuple[list[Purchase], list[tuple[str, str]]]:
     """gift: gift card ledger rows of orders, in the charges' shape plus "method": the order's gift card legs."""
     by_order: dict[str, list[dict]] = defaultdict(list)
+    joint: dict[str, list[tuple[str, Decimal]]] = {}  # first order of a shared charge -> the items of all its orders
     held = []
     for t in txs:
         if t["status"] != "Approved" or not t["orders"]:
@@ -266,8 +270,13 @@ def build_purchases(txs: list[dict], orders: dict[str, dict], gift: list[dict] =
             # monthly card charges: the total never reaches the bank, the installments do.
             continue
         if len(t["orders"]) > 1:
-            held.append((t["orders"][0], f"one charge of €{t['amount']} covers {len(t['orders'])} orders: not split automatically"))
-            continue
+            os_ = [orders.get(o) or {} for o in t["orders"]]
+            if not (t["kind"] == "Charge" and all(o.get("items") and o.get("total") for o in os_)
+                    and sum(o["total"] for o in os_) == t["amount"]):
+                held.append((t["orders"][0], f"one charge of €{t['amount']} covers {len(t['orders'])} orders: not split automatically"))
+                continue
+            # each order's total (shipping, discounts) is spread over its own items
+            joint[t["orders"][0]] = [x for o in os_ for x in purchases.proportional([Line(d, a) for d, a in o["items"]], o["total"])]
         by_order[t["orders"][0]].append(t)
     for g in gift:
         by_order[g["orders"][0]].append(g)
@@ -280,7 +289,7 @@ def build_purchases(txs: list[dict], orders: dict[str, dict], gift: list[dict] =
         out.append(Purchase(
             provider="amazon_it", id=oid, merchant=store_name(store), date=o["date"] or min(t["date"] for t in ts),
             total=sum((p.amount for p in pays), Decimal(0)), payments=pays,
-            lines=tuple(Line(title, price) for title, price in o["items"]), keywords=("AMAZON", "AMZN"),
+            lines=tuple(Line(title, price) for title, price in joint.get(oid, o["items"])), keywords=("AMAZON", "AMZN"),
         ))
     return out, held
 
@@ -316,15 +325,19 @@ class AmazonEU:
             txs = [t for t in listed if not elsewhere.intersection(t["orders"]) and not reloads.intersection(t["orders"])]
             gift = [g for g in gift if g["orders"][0] not in elsewhere]
             current = {o for t in [*txs, *gift] for o in t["orders"]}
-            known = {k: v for k, v in ctx.state.cursor.get("orders", {}).items() if k in current}  # details, fetched once
+            shared = {o for t in txs if len(t["orders"]) > 1 for o in t["orders"]}  # need the total, not kept before
+            known = {k: v for k, v in ctx.state.cursor.get("orders", {}).items()  # details, fetched once
+                     if k in current and ("total" in v or k not in shared)}
             for oid in current - known.keys():
                 time.sleep(PAGE_DELAY * random.uniform(0.8, 1.2))  # a first read fetches dozens: Amazon throttles bursts
                 o = parse_order(client.get("/your-orders/order-details", orderID=oid))
-                known[oid] = {"date": o["date"].isoformat() if o["date"] else None, "items": [[t, str(p)] for t, p in o["items"]]}
+                known[oid] = {"date": o["date"].isoformat() if o["date"] else None, "items": [[t, str(p)] for t, p in o["items"]],
+                              "total": str(o["total"]) if o["total"] is not None else None}
                 ctx.state.cursor = {**ctx.state.cursor, "orders": known}  # kept if Amazon cuts the read short (throttling)
             ctx.state.cursor = {**ctx.state.cursor, "orders": known}
             orders = {k: {"date": date.fromisoformat(v["date"]) if v["date"] else None,
-                          "items": [(t, Decimal(p)) for t, p in v["items"]]} for k, v in known.items()}
+                          "items": [(t, Decimal(p)) for t, p in v["items"]],
+                          "total": Decimal(v["total"]) if v.get("total") else None} for k, v in known.items()}
             ps, held = build_purchases(txs, orders, gift)
             for p in ps:
                 purchases.record(ctx.db, ctx.state, p)

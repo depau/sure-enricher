@@ -153,6 +153,7 @@ Health: `GET /healthz` (liveness) and `GET /readyz` (database and scheduler), at
   store; dates and prices are read in any EU store's language.
 - One order = one purchase whose legs are its real card charges (per shipment, per instalment, refunds) and its gift
   card payments; each leg is spread over the order's items in proportion to their prices.
+- One charge for several orders is one purchase when the orders' totals add up to it exactly; otherwise it is held.
 - With a gift card account chosen, every row of the gift card ledger (`/gc/balance`, the whole history on the
   first read, then three weeks back) becomes a transaction there: spent on an order (expense); refunds, released
   holds and balance added (a redeemed code, a reload) as income. Sure itself pairs a top-up with the card payment
