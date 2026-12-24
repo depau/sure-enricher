@@ -7,6 +7,8 @@ Over plain HTTP with the cookies of a signed-in browser (imported once, refreshe
   GET  .../shoppingMovementsAjax?pdfId=<id>...                308, body = relative URL of the receipt PDF
 Every ajax call MUST carry the CSRF header: one call without it logged the session out of the receipts area.
 The PDF text has the items, discounts, total and how it was paid (card, Ticket Restaurant, cash...).
+A receipt is first listed under a provisional 7-digit id and gets its final 10-digit one overnight, with the same PDF
+(seen on 10 receipts, Nov-Dec 2026): provisional ones are left for a later sync, or they would be recorded twice.
 With SPE_RECEIPTS_DIR set, every receipt PDF the site still lists is also kept there (the first run backfills).
 """
 
@@ -186,6 +188,8 @@ class Esselunga:
             new = parsed = kept = 0
             for m in client.receipts(card, date.min if backfill else since):
                 rid = str(m["id"])
+                if len(rid) < 10:
+                    continue  # provisional id
                 day = datetime.strptime(m["dataOperazione"], "%d/%m/%Y").date()
                 has_pdf = bool(m.get("isPDF") and m.get("isPdfAvailable"))
                 path = archive_path(root, ctx.state.user_id, ctx.state.id, day, rid) if root and has_pdf else None

@@ -142,6 +142,7 @@ Health: `GET /healthz` (liveness) and `GET /readyz` (database and scheduler), at
 
 - Session cookies (incl. the remember-me cookie), refreshed after every run. Each new receipt's PDF is parsed:
   items, Fidaty discounts, and payments (card, meal vouchers, cash); items must add up to the total.
+- A receipt gets its final id the night after the purchase; until then it is skipped, so it shows up a day later.
 - Voucher legs take food first (VAT 4–10%), the card the rest; an item straddling two legs is shared.
 - With `SPE_RECEIPTS_DIR`, every receipt PDF the site still lists is kept (the first run backfills).
 

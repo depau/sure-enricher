@@ -70,14 +70,16 @@ def test_receipt_pdfs_are_archived_once_including_a_backfill(db, tmp_path, monke
             return "card"
 
         def receipts(self, card, since):
-            listed = [{"id": 1, "dataOperazione": "03/01/2024", "importo": "9.90", "isPDF": True, "isPdfAvailable": True},
-                      {"id": 2, "dataOperazione": "02/11/2026", "importo": "4.50", "isPDF": True, "isPdfAvailable": True},
-                      {"id": 3, "dataOperazione": "01/02/2026", "importo": "1.00", "isPDF": True, "isPdfAvailable": True}]
+            listed = [{"id": 2000000001, "dataOperazione": "03/01/2024", "importo": "9.90", "isPDF": True, "isPdfAvailable": True},
+                      {"id": 2000000002, "dataOperazione": "02/11/2026", "importo": "4.50", "isPDF": True, "isPdfAvailable": True},
+                      {"id": 2000000003, "dataOperazione": "01/02/2026", "importo": "1.00", "isPDF": True, "isPdfAvailable": True},
+                      # today's purchase, under the provisional id Esselunga replaces overnight
+                      {"id": 1400004, "dataOperazione": "10/11/2026", "importo": "7.00", "isPDF": True, "isPdfAvailable": True}]
             return [m for m in listed if datetime.strptime(m["dataOperazione"], "%d/%m/%Y").date() >= since]
 
         def receipt_pdf(self, card, receipt_id):
             self.downloads.append(receipt_id)
-            return None if receipt_id == 3 else b"%PDF-1.7 receipt " + str(receipt_id).encode()  # 3: the site serves 0 bytes
+            return None if receipt_id == 2000000003 else b"%PDF-1.7 receipt " + str(receipt_id).encode()  # …3: the site serves 0 bytes
 
         def cookies(self):
             return []
@@ -87,13 +89,14 @@ def test_receipt_pdfs_are_archived_once_including_a_backfill(db, tmp_path, monke
     settings = Settings("http://sure.test", "s", receipts_dir=str(tmp_path))
     c = conn(db, "esselunga")
     c.session, c.cursor = vault.seal("s", {"cookies": []}), {"last_success": "2026-11-10"}
-    db.add(Evidence(user_id=1, connection_id=c.id, provider="esselunga", key="2", kind="purchase", payload={}))  # parsed before archiving existed
+    db.add(Evidence(user_id=1, connection_id=c.id, provider="esselunga", key="2000000002", kind="purchase", payload={}))  # parsed before archiving existed
     db.commit()
 
     assert esselunga.Esselunga().sync(Context(db, None, settings, c)).endswith("2 PDFs archived")
-    assert (tmp_path / f"user-1/esselunga-{c.id}/2024/2024-01-03_1.pdf").read_bytes() == b"%PDF-1.7 receipt 1"
-    assert (tmp_path / f"user-1/esselunga-{c.id}/2026/2026-11-02_2.pdf").exists()
-    assert db.query(Evidence).count() == 1  # the 2024 receipt is only archived, not matched against Sure
+    assert (tmp_path / f"user-1/esselunga-{c.id}/2024/2024-01-03_2000000001.pdf").read_bytes() == b"%PDF-1.7 receipt 2000000001"
+    assert (tmp_path / f"user-1/esselunga-{c.id}/2026/2026-11-02_2000000002.pdf").exists()
+    assert db.query(Evidence).count() == 1  # the 2024 receipt is only archived, the provisional one waits for its final id
+    assert 1400004 not in FakeClient.downloads
 
     FakeClient.downloads.clear()
     assert esselunga.Esselunga().sync(Context(db, None, settings, c)).endswith("0 PDFs archived")
