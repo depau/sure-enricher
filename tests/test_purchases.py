@@ -137,6 +137,36 @@ def test_amazon_charges_spread_over_items_by_price(db):
     assert sure.spending({CARD}) == D("90.00")
 
 
+def test_new_installment_leaves_the_ones_already_split_alone(db):
+    from dataclasses import replace
+
+    sure = FakeSure()
+    first = sure.add(CARD, "2026-11-05", "24.0", "Amazon", source="bank")
+    shop = conn(db, "amazon_it")
+    order = Purchase(
+        provider="amazon_it", id="405-1234567-1234567", merchant="Amazon.it", date=date(2026, 11, 5), total=D("24.00"),
+        payments=(Payment("card", D("24.00"), on=date(2026, 11, 5)),), lines=(Line("Spazzolino", D("48.00")),), keywords=("AMAZON",),
+    )
+    purchases.record(db, shop, order)
+    db.commit()
+    purchases.reconcile(db, sure.client(), {}, 1)
+    assert approve_and_apply(db, sure) == {"updated": 1, "split": 1}
+
+    second = sure.add(CARD, "2026-12-05", "24.0", "Amazon", source="bank")
+    purchases.record(db, shop, replace(order, total=D("48.00"), payments=(*order.payments, Payment("card", D("24.00"), on=date(2026, 12, 5)))))
+    db.commit()
+    assert purchases.reconcile(db, sure.client(), {}, 1) == "1/1 purchases linked"
+    planned = db.scalars(select(SureOp).where(SureOp.status == "planned")).all()
+    assert [(o.kind, o.transaction_id) for o in planned] == [("update", second["id"]), ("split", second["id"])]
+    assert db.scalar(select(Evidence)).payload["links"] == [first["id"], second["id"]]
+
+    # another order charged the same amount that day must not take the product entry either
+    purchases.record(db, shop, replace(order, id="405-7654321-7654321"))
+    db.commit()
+    purchases.reconcile(db, sure.client(), {}, 1)
+    assert db.scalar(select(Evidence).filter_by(key="405-7654321-7654321")).issue == "card €24.00: no Sure transaction yet"
+
+
 def test_edit_in_sure_after_planning_is_not_overwritten(db):
     sure = FakeSure()
     sure.add(EDENRED, "2026-11-03", "24.0", "ESSELUNGA MILANO")

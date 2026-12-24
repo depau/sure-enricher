@@ -84,7 +84,21 @@ def match(p: Purchase, txs: list[dict], wallets: dict[str, set[str]], claimed: s
     wallets: payment method -> the Sure accounts holding that balance (Edenred vouchers, Amazon gift card).
     picks: leg index (as a string) -> transaction id the owner chose among that leg's candidates (In sospeso).
     A pick only counts while that transaction is still a valid candidate.
+
+    A new installment or shipment reopens a purchase whose earlier legs we already wrote and split: those keep their
+    transaction, recognized by our marker in its notes.
     """
+    # Sure's API doesn't tell split children apart, and ours look like the charge itself (same amount, date, merchant).
+    # They have no source and their parent's date. ponytail: hides a manual entry on the same account and day as a split.
+    split_days = {(t["account"]["id"], t["date"]) for t in txs if t.get("split_parent")}
+
+    def ours(t: dict) -> bool:
+        return p.marker in (t.get("notes") or "")
+
+    def untouched(t: dict) -> bool:
+        child = not t.get("source") and (t["account"]["id"], t["date"]) in split_days
+        return not (t.get("split_parent") or t.get("excluded") or child)
+
     in_wallet = set().union(*wallets.values()) if wallets else set()
     out, taken = [], set(claimed)
     for i, pay in enumerate(p.payments):
@@ -98,15 +112,17 @@ def match(p: Purchase, txs: list[dict], wallets: dict[str, set[str]], claimed: s
             for t in txs
             if t["id"] not in taken
             and not t.get("transfer")
-            and not t.get("split_parent")
-            and not t.get("excluded")
+            and (ours(t) or untouched(t))
             and _amount(t) == pay.amount
             and start <= date.fromisoformat(t["date"]) <= end
             and (t["account"]["id"] in wallets[pay.method] if pay.method in wallets else t["account"]["id"] not in in_wallet)
         ]
         named = [t for t in cands if any(k.casefold() in _label(t) for k in p.keywords)]
         picked = next((t for t in cands if t["id"] == (picks or {}).get(str(i))), None)
-        if picked is not None:
+        written = next((t for t in cands if ours(t)), None)
+        if written is not None:
+            m = LegMatch(pay, written, cands, strong=True)
+        elif picked is not None:
             m = LegMatch(pay, picked, cands, strong=True)  # a human chose it
         elif pay.method in wallets and len(cands) == 1:
             m = LegMatch(pay, cands[0], cands, strong=True)  # dedicated wallet: amount + date is enough
