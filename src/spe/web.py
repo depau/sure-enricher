@@ -22,6 +22,8 @@ from jinja2 import Environment, PackageLoader, pass_context, select_autoescape
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
+from starlette.websockets import WebSocketDisconnect
+from websockets.exceptions import WebSocketException
 
 from spe import livelogin, vault, views
 from spe.i18n import Tr, language
@@ -356,6 +358,7 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
     # One at a time: overlapping loads of the page (a reload while the browser starts) would each open a tab and erase
     # the other's. ponytail: one lock for everyone, a slow start also delays other users' sign-ins.
     opening = threading.Lock()
+    cancelled: set[int] = set()  # sign-ins cancelled, maybe while still opening: open_login then closes them itself
     # Kubernetes: the browser runs while sign-ins hold it. Elsewhere (compose) it always runs.
     browser = Deployment(s.login_browser_deployment) if s.login_browser_deployment else None
 
@@ -395,40 +398,61 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
         login.touched = now()
         return login
 
+    def open_login(user: User, cid: int, provider: str) -> Login | None:
+        """The connection's open sign-in, or a new one; starting the browser can take a minute. None: it didn't work,
+        or the sign-in was cancelled meanwhile."""
+        sweep()
+        with opening:
+            cancelled.discard(cid)
+            login = logins.get(cid)
+            if login is not None and login.user_id == user.id and login.tab.alive():
+                return login
+            held = False
+            try:
+                if browser is not None:
+                    browser.hold(s.login_browser_cdp)  # before close_login: the browser stays up in between
+                    held = True
+                close_login(cid)
+                tab = LoginTab(s.login_browser_cdp, sched.providers[provider].login_url)
+                tab.dispose_others({x.tab.context for x in logins.values()})
+            except (httpx.HTTPError, OSError, RuntimeError, WebSocketException):
+                log.exception("login browser unavailable")
+                if held:
+                    browser.release()
+                return None
+            login = logins[cid] = Login(tab, user.id, now(), provider)
+            if cid in cancelled:
+                close_login(cid)
+                return None
+            return login
+
     @app.get("/connections/{cid}/login", response_class=HTMLResponse)
     def login_page(cid: int, user: Me, failed: str | None = None) -> Response:
-        sweep()
-        with opening, db() as d:
+        """Shown at once: its websocket opens the sign-in."""
+        with db() as d:
             c = own_connection(d, user, cid)
             if not can_import(c):
                 raise HTTPException(404)
-            login = logins.get(cid)
-            if login is None or login.user_id != user.id or not login.tab.alive():
-                held = False
-                try:
-                    if browser is not None:
-                        browser.hold(s.login_browser_cdp)  # before close_login: the browser stays up in between
-                        held = True
-                    close_login(cid)
-                    tab = LoginTab(s.login_browser_cdp, sched.providers[c.provider].login_url)
-                    tab.dispose_others({x.tab.context for x in logins.values()})
-                except (httpx.HTTPError, OSError, RuntimeError):
-                    log.exception("login browser unavailable")
-                    if held:
-                        browser.release()
-                    return back(f"/connections?open={cid}&failed=unreachable#c{cid}")
-                logins[cid] = Login(tab, user.id, now(), c.provider)
             return render("login.html", user, "connections", title=tr_for(user)("Reconnect %(name)s", name=tr_for(user)(PROVIDERS[c.provider].name)), c=c, ui=PROVIDERS[c.provider],
                           error=IMPORT_FAILED.get(failed or ""))
 
     @app.websocket("/connections/{cid}/login/ws")
     async def login_ws(websocket: WebSocket, cid: int) -> None:
         user = session_user(websocket.cookies)
-        login = logins.get(cid)
-        if user is None or websocket.headers.get("origin") != origin or login is None or login.user_id != user.id:
+        with db() as d:
+            c = d.get(Connection, cid)
+        if user is None or websocket.headers.get("origin") != origin or c is None or c.user_id != user.id or not can_import(c):
             await websocket.close(code=4403)  # also refuses other sites' pages (cross-site websocket hijacking)
             return
         await websocket.accept()
+        login = await run_in_threadpool(open_login, user, cid, c.provider)
+        try:
+            await websocket.send_json({"t": "ready" if login else "unavailable"})
+        except WebSocketDisconnect:  # the page was reloaded or left meanwhile
+            return
+        if login is None:
+            await websocket.close()
+            return
         login.touched = now()
         provider = sched.providers[login.provider]
         if await livelogin.bridge(websocket, login.tab.page_ws, provider.domains, provider.login_url,
@@ -456,7 +480,9 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
 
     @app.post("/connections/{cid}/login/cancel")
     def login_cancel(cid: int, user: Me) -> RedirectResponse:
-        own_login(user, cid)
+        with db() as d:
+            own_connection(d, user, cid)
+        cancelled.add(cid)
         close_login(cid)
         return back(f"/connections?open={cid}#c{cid}")
 

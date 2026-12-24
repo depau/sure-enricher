@@ -16,7 +16,18 @@
 .busy.on{opacity:1}.busy::before{content:"";position:absolute;top:0;bottom:0;width:30%;background:var(--ok);animation:busy 1.1s ease-in-out infinite}
 @keyframes busy{from{left:-30%}to{left:100%}}
 @media (prefers-reduced-motion:reduce){.busy::before{animation:none;width:100%;left:0;opacity:.6}}
-.page .wait{position:absolute;inset:0;display:grid;place-items:center;color:#71717A;font-size:13px;line-height:1.4;pointer-events:none}
+/* Until the first frame: a page-like skeleton, as tall as the browser's view so nothing moves when it arrives. */
+.page.wait{aspect-ratio:1280/813;overflow:hidden}.page.wait #screen{display:none}
+.skel{position:absolute;inset:0;line-height:1.4;color:#71717A;font-size:13px;pointer-events:none}
+.skel i{display:block;background:#E4E4E7;border-radius:6px;animation:skel 1.6s ease-in-out infinite}
+.skel .hd{height:9%;border-bottom:1px solid #E4E4E7;display:flex;align-items:center;justify-content:space-between;padding:0 4%}
+.skel .hd i{width:14%;height:36%}.skel .hd i+i{width:26%}
+.skel .bd{width:min(320px,70%);margin:7% auto 0;display:grid;gap:14px}
+.skel .bd i{height:38px}.skel .bd i:first-child{width:55%;height:22px}.skel .bd i.s{width:35%;height:12px;margin-bottom:-6px}
+.skel p{text-align:center;margin-top:8px}
+.skel.off i{animation:none}
+@keyframes skel{50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){.skel i{animation:none}}
 .sink{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none}
 .toast{position:absolute;left:50%;top:16px;transform:translateX(-50%);background:var(--card2);border:1px solid var(--line2);border-radius:9px;padding:8px 12px;font-size:12.5px;line-height:1.4;box-shadow:0 10px 30px rgba(0,0,0,.45);transition:opacity .2s;opacity:0;pointer-events:none}
 .toast.on{opacity:1}
@@ -30,7 +41,7 @@ kbd{font:500 11.5px "Geist Mono",monospace;border:1px solid var(--line2);border-
 .pop .row{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px;color:var(--dim)}.pop .row span{flex:1}
 .bar{display:flex;align-items:center;gap:12px;margin-top:14px;flex-wrap:wrap}
 .note{font-size:12px;color:var(--dim);max-width:560px;line-height:1.5}
-.bar .pill{margin-left:auto}
+.bar .pill{margin-left:auto}#import:disabled{opacity:.45;cursor:default}
 </style>{% endblock %}
 {% block main %}
 <div class="top"><div><h1 style="display:flex;align-items:center;gap:10px"><span class="logo" style="background:{{ ui.color }};width:24px;height:24px">{{ ui.name[0] }}</span> {{ _("Reconnect %(name)s", name=_(ui.name)) }}{% if c.label %} <span class="muted" style="font-size:15px;font-weight:400">· {{ c.label }}</span>{% endif %}</h1></div>
@@ -40,10 +51,10 @@ kbd{font:500 11.5px "Geist Mono",monospace;border:1px solid var(--line2);border-
 <div class="card browser">
   <div class="chrome"><button type="button" id="back" title="{{ _('Back') }}" aria-label="{{ _('Back') }}">←</button><button type="button" id="reload" title="{{ _('Reload') }}" aria-label="{{ _('Reload') }}">↻</button>
     <span class="url" id="url">…</span><span class="live" id="live">{{ _("connecting") }}</span></div>
-  <div class="page" id="page">
+  <div class="page wait" id="page">
     <div class="busy" id="busy" role="progressbar" aria-label="{{ _('The site is loading') }}"></div>
     <img id="screen" alt="{{ _('Login browser') }}" draggable="false">
-    <div class="wait" id="wait">{{ _("Opening the browser…") }}</div>
+    <div class="skel" id="skel"><div class="hd"><i></i><i></i></div><div class="bd"><i></i><i class="s"></i><i></i><i class="s"></i><i></i><i></i><p id="wait" role="status">{{ _("Opening the browser…") }}</p></div></div>
     <textarea class="sink" id="sink" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="{{ _('Login browser keyboard') }}"></textarea>
     <div class="toast" id="toast" role="status"></div>
   </div>
@@ -65,7 +76,7 @@ kbd{font:500 11.5px "Geist Mono",monospace;border:1px solid var(--line2);border-
 <div class="bar">
   <div class="note">{{ _("What you type or paste only reaches the login browser, through Enrich. It isn't logged or saved: only the session is kept, encrypted, after you sign in.") }}</div>
   <span class="pill" id="state">{{ _("Waiting for sign-in…") }}</span>
-  <form method="post" action="{{ base }}/connections/{{ c.id }}/login/import"><button class="btn pri">{{ _("Import session") }}</button></form>
+  <form method="post" action="{{ base }}/connections/{{ c.id }}/login/import"><button class="btn pri" id="import" disabled>{{ _("Import session") }}</button></form>
 </div>
 
 <script>
@@ -77,20 +88,22 @@ kbd{font:500 11.5px "Geist Mono",monospace;border:1px solid var(--line2);border-
   const screen = $("screen"), page = $("page"), sink = $("sink"), toast = $("toast"), live = $("live");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}{{ base }}/connections/{{ c.id }}/login/ws`);
-  let size = { w: 1, h: 1 }, field = null, toastTimer, busyTimer;
+  let size = { w: 1, h: 1 }, field = null, toastTimer, busyTimer, ready = false;  // ready: the browser is up
   const setBusy = (on) => { $("busy").classList.toggle("on", on); if (ws.readyState === 1) live.textContent = on ? t("loading…") : t("live"); };
   const CURSORS = new Set(["default", "pointer", "text", "vertical-text", "move", "grab", "grabbing", "not-allowed", "no-drop", "wait",
     "progress", "help", "crosshair", "cell", "copy", "alias", "zoom-in", "zoom-out", "col-resize", "row-resize", "ew-resize", "ns-resize",
     "nesw-resize", "nwse-resize", "n-resize", "s-resize", "e-resize", "w-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize", "all-scroll"]);  // never "none": the pointer must stay visible
-  const send = (m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+  const send = (m) => ready && ws.readyState === 1 && ws.send(JSON.stringify(m));
   const mods = (e) => ({ alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey });
   const say = (text) => { toast.textContent = text; toast.classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove("on"), 2500); };
 
-  ws.onopen = () => { live.textContent = t("live"); live.classList.add("on"); };
-  ws.onclose = () => { live.textContent = t("disconnected: reload the page"); live.classList.remove("on"); };
+  ws.onclose = () => { live.textContent = t("disconnected: reload the page"); live.classList.remove("on");
+    const skel = $("skel"); if (skel) { skel.classList.add("off"); $("wait").textContent = t("disconnected: reload the page"); } };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.t === "frame") { screen.src = "data:image/jpeg;base64," + m.data; size = { w: m.w, h: m.h }; $("wait")?.remove(); }
+    if (m.t === "frame") { screen.src = "data:image/jpeg;base64," + m.data; size = { w: m.w, h: m.h }; $("skel")?.remove(); page.classList.remove("wait"); }
+    else if (m.t === "ready") { ready = true; $("import").disabled = false; live.textContent = t("live"); live.classList.add("on"); }
+    else if (m.t === "unavailable") location.replace("{{ base }}/connections?open={{ c.id }}&failed=unreachable#c{{ c.id }}");
     else if (m.t === "url") $("url").textContent = m.value || "";
     else if (m.t === "loading") {
       // a long-polling request would otherwise keep it on forever

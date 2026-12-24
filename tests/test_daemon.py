@@ -84,6 +84,16 @@ def sign_in(c: TestClient, user: str) -> None:
     assert (r.status_code, r.headers["location"]) == (303, "/enrich/")
 
 
+def open_login(c: TestClient, cid: int) -> str:
+    """What the sign-in page's websocket is told first: the browser is ready, or unavailable."""
+    with c.websocket_connect(f"wss://sure.example/enrich/connections/{cid}/login/ws", headers={"origin": "https://sure.example"}) as ws:
+        return ws.receive_json()["t"]
+
+
+async def no_bridge(*_) -> bool:
+    return False
+
+
 def test_connection_state_machine(db):
     p, sure = FakeProvider(), FakeSure().client()
     p.outcomes = [RuntimeError("upstream 500"), NeedsAuth("session expired"), "3 movements"]
@@ -192,9 +202,8 @@ def test_connections_are_added_configured_with_own_accounts_and_removed(engine):
     assert "Manca il prestito" not in c.get("/enrich/connections").text
 
     c.post("/enrich/connections", data={"provider": "amazon_it"}, **post)
-    r = c.get("/enrich/connections/2/login", follow_redirects=False)  # the login browser isn't running
-    assert r.headers["location"] == "/enrich/connections?open=2&failed=unreachable#c2"
-    assert "Il browser di login non risponde" in c.get(r.headers["location"]).text
+    assert open_login(c, 2) == "unavailable"  # the login browser isn't running
+    assert "Il browser di login non risponde" in c.get("/enrich/connections?open=2&failed=unreachable").text
     assert c.post("/enrich/connections/1/delete", **post).status_code == 303
     with Session(engine) as db:
         assert db.get(Connection, 1) is None
@@ -283,6 +292,7 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
             self.closed = True
 
     monkeypatch.setattr(web, "LoginTab", FakeTab)
+    monkeypatch.setattr(web.livelogin, "bridge", no_bridge)
     fake = FakeSureOAuth({"finn": set()})
     settings = replace(SETTINGS, login_browser_cdp="http://login-browser:9222")
     auth = SureAuth(engine, settings, transport=httpx.MockTransport(fake.handler))
@@ -292,11 +302,16 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
     assert c.post("/enrich/connections", data={"provider": "amazon_it"}, **post).headers["location"] == "/enrich/connections/1/login"
 
     assert "Riconnetti Amazon" in c.get("/enrich/connections/1/login").text
+    with pytest.raises(WebSocketDisconnect) as refused, c.websocket_connect("wss://sure.example/enrich/connections/1/login/ws", headers={"origin": "https://evil.example"}) as ws:
+        ws.receive_text()
+    assert refused.value.code == 4403 and not FakeTab.opened
+    sign_in(other := TestClient(c.app, base_url="https://sure.example"), "gus")
+    with pytest.raises(WebSocketDisconnect):  # someone else's connection
+        open_login(other, 1)
+    assert other.post("/enrich/connections/1/login/cancel", **post).status_code == 404 and not FakeTab.opened
+    assert open_login(c, 1) == "ready"
     [tab] = FakeTab.opened
     assert tab.url.startswith("https://www.amazon.it/")
-    with pytest.raises(WebSocketDisconnect) as refused, c.websocket_connect("/enrich/connections/1/login/ws", headers={"origin": "https://evil.example"}) as ws:
-        ws.receive_text()
-    assert refused.value.code == 4403
 
     r = c.post("/enrich/connections/1/login/import", **post)  # not signed in yet: back to the browser, nothing stored
     assert r.headers["location"] == "/enrich/connections/1/login?failed=signed-out" and not tab.closed
@@ -306,7 +321,7 @@ def test_live_sign_in_imports_the_session_and_erases_the_browser_context(engine,
     with Session(engine) as db:
         conn_ = db.get(Connection, 1)
         assert vault.unseal("s", conn_.session)["cookies"][0]["name"] == "at-acbit" and conn_.sync_requested
-    assert c.post("/enrich/connections/1/login/cancel", **post).status_code == 404  # nothing left open
+    assert c.post("/enrich/connections/1/login/import", **post).status_code == 404  # nothing left open
     with Session(engine) as db:  # signed in but failing for another reason: signing in again stays one click away
         db.get(Connection, 1).status = "blocked"
         db.commit()
@@ -377,6 +392,7 @@ def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engin
     monkeypatch.setattr(web, "Deployment", lambda name: loginbrowser.Deployment(
         name, httpx.Client(base_url="https://api", transport=httpx.MockTransport(api)), tmp_path))
     monkeypatch.setattr(loginbrowser, "wait_for_cdp", wait_for_cdp)
+    monkeypatch.setattr(web.livelogin, "bridge", no_bridge)
     monkeypatch.setattr(web, "LoginTab", FakeTab)
     settings = replace(SETTINGS, login_browser_cdp="http://sure-login-browser:9222", login_browser_deployment="sure-login-browser")
     auth = SureAuth(engine, settings, transport=httpx.MockTransport(FakeSureOAuth({"gina": set()}).handler))
@@ -388,8 +404,9 @@ def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engin
         for provider in ("amazon_it", "esselunga", "aliexpress"):
             c.post("/enrich/connections", data={"provider": provider}, **post)
 
-        assert c.get("/enrich/connections/1/login").status_code == 200 and replicas == [0, 1]
-        assert c.get("/enrich/connections/2/login").status_code == 200 and replicas == [0, 1, 1]
+        assert c.get("/enrich/connections/1/login").status_code == 200 and replicas == [0]  # shown before the browser starts
+        assert open_login(c, 1) == "ready" and replicas == [0, 1]
+        assert open_login(c, 2) == "ready" and replicas == [0, 1, 1]
         c.post("/enrich/connections/1/login/cancel", **post)
         assert replicas[-1] == 1  # the other sign-in still needs it
         c.post("/enrich/connections/2/login/cancel", **post)
@@ -398,22 +415,30 @@ def test_on_kubernetes_the_login_browser_runs_only_while_sign_ins_are_open(engin
         tabs.clear()
         answers["slow"] = True  # the page is reloaded while the browser starts: both loads share one sign-in
         with ThreadPoolExecutor(2) as pool:
-            loads = list(pool.map(lambda _: c.get("/enrich/connections/1/login").status_code, range(2)))
-        assert loads == [200, 200] and len(tabs) == 1 and not tabs[0].closed
+            loads = list(pool.map(lambda _: open_login(c, 1), range(2)))
+        assert loads == ["ready", "ready"] and len(tabs) == 1 and not tabs[0].closed
         answers["slow"] = False
         tabs[0].dead = True  # the browser died: a reload starts it again with a new tab
-        assert c.get("/enrich/connections/1/login").status_code == 200 and len(tabs) == 2 and replicas[-1] == 1
-        assert c.get("/enrich/connections/1/login").status_code == 200 and len(tabs) == 2
+        assert open_login(c, 1) == "ready" and len(tabs) == 2 and replicas[-1] == 1
+        assert open_login(c, 1) == "ready" and len(tabs) == 2
         c.post("/enrich/connections/1/login/cancel", **post)
         assert replicas[-1] == 0
 
+        answers["slow"] = True  # cancelled while the browser starts: it doesn't stay up for nobody
+        both.reset()
+        with ThreadPoolExecutor(1) as pool:
+            load = pool.submit(open_login, c, 1)
+            while replicas[-1] != 1:
+                time.sleep(0.01)
+            assert c.post("/enrich/connections/1/login/cancel", **post).status_code == 303
+            assert load.result() == "unavailable" and replicas[-1] == 0 and tabs[-1].closed
+        answers["slow"] = False
+
         answers["cdp"] = False  # e.g. no node can take the pod
-        r = c.get("/enrich/connections/3/login", follow_redirects=False)
-        assert r.headers["location"] == "/enrich/connections?open=3&failed=unreachable#c3" and replicas[-2:] == [1, 0]
+        assert open_login(c, 3) == "unavailable" and replicas[-2:] == [1, 0]
 
         answers["cdp"] = True
-        c.get("/enrich/connections/1/login")
-        assert replicas[-1] == 1
+        assert open_login(c, 1) == "ready" and replicas[-1] == 1
         later = datetime.now(UTC) + web.LOGIN_TTL + timedelta(minutes=1)
         monkeypatch.setattr(web, "now", lambda: later)  # the sign-in was left without input: nobody opens another page
         deadline = time.monotonic() + 5
