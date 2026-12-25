@@ -46,6 +46,7 @@ IMPORT_FAILED = {
 }
 LOGIN_TTL = timedelta(minutes=20)  # a sign-in left this long without input is erased
 SWEEP_EVERY = 60  # seconds
+ON_HOLD = Evidence.issue.is_not(None) & Evidence.payload["ignored"].as_boolean().is_not(True)
 
 
 @dataclass
@@ -221,7 +222,7 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
         with db() as d:
             conns = d.scalars(select(Connection).where(Connection.user_id == user.id)).all()
             counts = dict(d.execute(select(SureOp.status, func.count()).where(SureOp.user_id == user.id).group_by(SureOp.status)).all())
-            held = d.scalar(select(func.count()).select_from(Evidence).where(Evidence.user_id == user.id, Evidence.issue.is_not(None)))
+            held = d.scalar(select(func.count()).select_from(Evidence).where(Evidence.user_id == user.id, ON_HOLD))
             return {
                 "connections": {c.id: {"provider": c.provider, "status": c.status, "message": c.message,
                                        "last_success_at": c.last_success_at, "next_run_at": c.next_run_at} for c in conns},
@@ -639,9 +640,8 @@ def create_app(sched: Scheduler, auth: SureAuth) -> FastAPI:
             out |= {"big": views.eur(cur.get("outstanding", 0), tr), "unit": "to repay",
                     "l1": tr("Pay in 3 · loan in Sure") if (c.config or {}).get("loan_account") else tr("Pay in 3 · notes only")}
         else:
-            counts = dict(d.execute(select(Evidence.issue.is_(None), func.count()).where(Evidence.connection_id == c.id, Evidence.kind == "purchase")
-                                    .group_by(Evidence.issue.is_(None))).all())
-            linked, held = counts.get(True, 0), counts.get(False, 0)
+            linked, held = (d.scalar(select(func.count()).select_from(Evidence).where(Evidence.connection_id == c.id, Evidence.kind == "purchase", which))
+                            for which in (Evidence.issue.is_(None), ON_HOLD))
             out |= {"big": str(linked + held), "unit": "receipts" if c.provider == "esselunga" else "orders",
                     "l1": tr("%(linked)s linked · %(held)s on hold", linked=linked, held=held) if held else tr("%(linked)s linked", linked=linked)}
             if (c.config or {}).get("gift_card_account") and "balance" in cur.get("gift_card", {}):

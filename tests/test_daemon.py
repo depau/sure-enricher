@@ -497,10 +497,12 @@ def test_in_sospeso_lets_the_owner_pick_among_the_offered_candidates_or_ignore(e
                               "payments": [{"method": "card", "amount": "24.00"}], "candidates": {"0": cand}}),
             Evidence(user_id=uid, connection_id=shop.id, provider="esselunga", key="R2", kind="purchase", issue="not linked yet",
                      payload={"id": "R2", "merchant": "Esselunga", "date": "2026-11-05", "total": "5.00", "payments": []}),
+            Evidence(user_id=uid, connection_id=shop.id, provider="esselunga", key="R3", kind="purchase", payload={"id": "R3"}),  # linked
         ])
         db.commit()
         r1 = db.scalar(select(Evidence).filter_by(key="R1")).id
 
+    assert "1 collegati · 2 in sospeso" in c.get("/enrich/").text and c.get("/enrich/status").json()["held_evidence"] == 2
     page = c.get("/enrich/held").text
     assert "2 transazioni possibili in Sure" in page and "In attesa del collegamento con Sure" in page
     assert 'class="n w">1<' in page  # only the one waiting on a decision counts
@@ -510,3 +512,6 @@ def test_in_sospeso_lets_the_owner_pick_among_the_offered_candidates_or_ignore(e
     with Session(engine) as db:
         assert db.get(Evidence, r1).payload["picks"] == {"0": "tx2"} and db.get(Evidence, r1).payload["ignored"]
     assert 'class="n w"' not in c.get("/enrich/held").text and "Ignorati (1)" in c.get("/enrich/held").text
+    assert "1 collegati · 1 in sospeso" in c.get("/enrich/").text and c.get("/enrich/status").json()["held_evidence"] == 1  # not the ignored one
+    assert c.post(f"/enrich/held/{r1}", data={"action": "restore"}, **post).status_code == 303
+    assert "1 collegati · 2 in sospeso" in c.get("/enrich/").text  # "ignored": false counts again
